@@ -66,7 +66,33 @@ json decode_helper(const string& encoded_value, size_t& index) {
         
         index++; // Skip the closing 'e'
         return json(list);
-    } else {
+    } else if( c == 'd') {
+        // Example: "d3:foo3:bare" -> {"foo": "bar"}
+        json obj = json::object();
+        index++; // Skip 'd'
+        
+        while (index < encoded_value.length() && encoded_value[index] != 'e') {
+            // Decode key (must be a string)
+            json key_json = decode_helper(encoded_value, index);
+            if (!key_json.is_string()) {
+                throw runtime_error("Dictionary keys must be strings");
+            }
+            string key = key_json.get<string>();
+            
+            // Decode value
+            json value = decode_helper(encoded_value, index);
+            
+            obj[key] = value;
+        }
+        
+        if (index >= encoded_value.length()) {
+            throw runtime_error("Unterminated dictionary");
+        }
+        
+        index++; // Skip the closing 'e'
+        return obj;
+
+    }else {
         throw runtime_error("Unhandled encoded value at index " + to_string(index));
     }
 }
