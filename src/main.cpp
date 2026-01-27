@@ -4,11 +4,63 @@
 #include <cctype>
 #include <cstdlib>
 #include <fstream>
+#include <openssl/sha.h>
 
 #include "lib/nlohmann/json.hpp"
 
 using json = nlohmann::json;
 using namespace std;
+
+// --- Helper: Convert Binary Hash to Hex String ---
+string to_hex(const unsigned char* hash, size_t length) {
+    stringstream ss;
+    ss << hex << setfill('0');
+    for (size_t i = 0; i < length; ++i) {
+        ss << setw(2) << (int)hash[i];
+    }
+    return ss.str();
+}
+
+// --- Helper: Calculate SHA1 using OpenSSL ---
+string calculate_sha1(const string& input) {
+    unsigned char hash[SHA_DIGEST_LENGTH]; // SHA_DIGEST_LENGTH is defined as 20
+    
+    // 2. The core OpenSSL function call
+    SHA1(reinterpret_cast<const unsigned char*>(input.c_str()), input.length(), hash);
+    
+    return to_hex(hash, SHA_DIGEST_LENGTH);
+}
+
+// --- Helper: Calculate Byte Length of a Bencoded Element ---
+// This is needed to know exactly how many bytes to copy for the hash
+size_t get_element_length(const string& data, size_t index) {
+    if (index >= data.length()) return 0;
+    char c = data[index];
+    
+    if (isdigit(c)) {
+        // String: "5:hello" -> length is digits + 1 (colon) + 5
+        size_t colon = data.find(':', index);
+        if (colon == string::npos) return 0;
+        long len = atol(data.substr(index, colon - index).c_str());
+        return (colon - index) + 1 + len; 
+    } else if (c == 'i') {
+        // Integer: "i42e" -> length is distance to 'e' + 1
+        size_t end = data.find('e', index);
+        if (end == string::npos) return 0;
+        return (end - index) + 1;
+    } else if (c == 'l' || c == 'd') {
+        // List/Dict: "d...e" -> Scan internally to find the matching 'e'
+        size_t start = index;
+        index++; // skip start char
+        while (index < data.length() && data[index] != 'e') {
+            size_t len = get_element_length(data, index);
+            if (len == 0) return 0; 
+            index += len;
+        }
+        return (index + 1) - start; // include closing 'e'
+    }
+    return 0;
+}
 
 json decode_helper(const string& encoded_value, size_t& index) {
     if (index >= encoded_value.length()) {
@@ -143,7 +195,34 @@ int main(int argc, char* argv[]) {
             // FIX 2 & 3: Add labels and use .get<string>() to remove quotes
             cout << "Tracker URL: " << info_json["announce"].get<string>() << endl;
             cout << "Length: " << info_json["info"]["length"] << endl;
-            
+            // 1. Find the "info" key in the raw file
+            size_t index = 0;
+            if (content[index] == 'd') {
+                index++; 
+                while (index < content.length() && content[index] != 'e') {
+                    // Read Key
+                    size_t key_len = get_element_length(content, index);
+                    string key_raw = content.substr(index, key_len);
+                    string key_str = key_raw.substr(key_raw.find(':') + 1);
+                    
+                    // Move index to Value
+                    index += key_len;
+                    
+                    // Get Value Length (This is the "Slicing" logic)
+                    size_t val_len = get_element_length(content, index);
+                    
+                    if (key_str == "info") {
+                        // WE FOUND IT!
+                        // Extract exactly these bytes. No re-encoding needed.
+                        string info_raw = content.substr(index, val_len);
+                        cout << "Info Hash: " << calculate_sha1(info_raw) << endl;
+                        break;
+                    }
+                    
+                    // Skip this value and check the next key
+                    index += val_len;
+                }
+            }
         } catch (const exception& e) {
             cerr << "Error parsing torrent file: " << e.what() << endl;
             return 1;
