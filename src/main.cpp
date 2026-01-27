@@ -3,6 +3,7 @@
 #include <vector>
 #include <cctype>
 #include <cstdlib>
+#include <fstream>
 
 #include "lib/nlohmann/json.hpp"
 
@@ -123,6 +124,30 @@ int main(int argc, char* argv[]) {
         string encoded_value = argv[2];
         json decoded_value = decode_bencoded_value(encoded_value);
         cout << decoded_value.dump() << endl;
+    } else if( command == "info"){
+        string filename = argv[2];
+        
+        // FIX 1: Open in binary mode to safely read raw bytes
+        ifstream file(filename, ios::binary);
+        if (!file.is_open()) {
+            cerr << "Could not open file: " << filename << endl;
+            return 1;
+        }
+
+        // Read the entire file into a string
+        string content((istreambuf_iterator<char>(file)), istreambuf_iterator<char>());
+        
+        try {
+            json info_json = decode_bencoded_value(content);
+            
+            // FIX 2 & 3: Add labels and use .get<string>() to remove quotes
+            cout << "Tracker URL: " << info_json["announce"].get<string>() << endl;
+            cout << "Length: " << info_json["info"]["length"] << endl;
+            
+        } catch (const exception& e) {
+            cerr << "Error parsing torrent file: " << e.what() << endl;
+            return 1;
+        }
     } else {
         cerr << "unknown command: " << command << endl;
         return 1;
