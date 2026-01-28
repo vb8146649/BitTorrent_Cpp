@@ -47,23 +47,34 @@ size_t WriteCallback(void* contents, size_t size, size_t nmemb, void* userp) {
 }
 
 // --- Helper: Convert Binary Hash to Hex String ---
-string to_hex(const unsigned char* hash, size_t length) {
+// 1. Generic Helper: Converts bytes to Hex String
+// (Added an overload to accept std::string directly for easier chaining)
+string to_hex(const unsigned char* data, size_t length) {
     stringstream ss;
     ss << hex << setfill('0');
     for (size_t i = 0; i < length; ++i) {
-        ss << setw(2) << (int)hash[i];
+        ss << setw(2) << (int)data[i];
     }
     return ss.str();
 }
 
-// --- Helper: Calculate SHA1 using OpenSSL ---
-string calculate_sha1(const string& input) {
-    unsigned char hash[SHA_DIGEST_LENGTH]; // SHA_DIGEST_LENGTH is defined as 20
-    
-    // 2. The core OpenSSL function call
+// Overload: Allows passing a string directly to to_hex
+string to_hex(const string& data) {
+    return to_hex(reinterpret_cast<const unsigned char*>(data.c_str()), data.length());
+}
+
+// 2. Core Logic: Returns SHA-1 as RAW BYTES
+// This is the ONLY place where OpenSSL's SHA1 function is called.
+string calculate_sha1_bytes(const string& input) {
+    unsigned char hash[SHA_DIGEST_LENGTH]; // SHA_DIGEST_LENGTH = 20
     SHA1(reinterpret_cast<const unsigned char*>(input.c_str()), input.length(), hash);
-    
-    return to_hex(hash, SHA_DIGEST_LENGTH);
+    return string(reinterpret_cast<char*>(hash), SHA_DIGEST_LENGTH);
+}
+
+// 3. Wrapper: Returns SHA-1 as HEX STRING
+// No logic here, just reuses the functions above.
+string calculate_sha1(const string& input) {
+    return to_hex(calculate_sha1_bytes(input));
 }
 
 // --- Helper: Calculate Byte Length of a Bencoded Element ---
@@ -190,6 +201,44 @@ json decode_bencoded_value(const string& encoded_value) {
     return decode_helper(encoded_value, index);
 }
 
+// --- 1. Generic Scanner: Finds a key in a dictionary and returns its RAW value ---
+// Returns an empty string if not found.
+string get_bencoded_value_raw(const string& data, const string& target_key) {
+    size_t index = 0;
+    
+    // Ensure it's a dictionary
+    if (index >= data.length() || data[index] != 'd') return "";
+    index++; // Skip 'd'
+
+    while (index < data.length() && data[index] != 'e') {
+        // 1. Read Key
+        size_t key_len = get_element_length(data, index);
+        if (key_len == 0) break;
+        
+        string key_raw = data.substr(index, key_len);
+        // Extract "info" from "4:info"
+        size_t colon = key_raw.find(':');
+        if (colon == string::npos) break; 
+        string key_str = key_raw.substr(colon + 1);
+
+        index += key_len; // Move past key
+
+        // 2. Read Value
+        size_t val_len = get_element_length(data, index);
+        if (val_len == 0) break;
+
+        // 3. Check Match
+        if (key_str == target_key) {
+            return data.substr(index, val_len);
+        }
+
+        index += val_len; // Skip value
+    }
+    return "";
+}
+
+
+
 int main(int argc, char* argv[]) {
     // Flush after every cout / cerr
     cout << unitbuf;
@@ -231,32 +280,12 @@ int main(int argc, char* argv[]) {
             cout << "Tracker URL: " << info_json["announce"].get<string>() << endl;
             cout << "Length: " << info_json["info"]["length"] << endl;
             // 1. Find the "info" key in the raw file
-            size_t index = 0;
-            if (content[index] == 'd') {
-                index++; 
-                while (index < content.length() && content[index] != 'e') {
-                    // Read Key
-                    size_t key_len = get_element_length(content, index);
-                    string key_raw = content.substr(index, key_len);
-                    string key_str = key_raw.substr(key_raw.find(':') + 1);
-                    
-                    // Move index to Value
-                    index += key_len;
-                    
-                    // Get Value Length (This is the "Slicing" logic)
-                    size_t val_len = get_element_length(content, index);
-                    
-                    if (key_str == "info") {
-                        // WE FOUND IT!
-                        // Extract exactly these bytes. No re-encoding needed.
-                        string info_raw = content.substr(index, val_len);
-                        cout << "Info Hash: " << calculate_sha1(info_raw) << endl;
-                        break;
-                    }
-                    
-                    // Skip this value and check the next key
-                    index += val_len;
-                }
+            string info_raw = get_bencoded_value_raw(content, "info");
+        
+            if (!info_raw.empty()) {
+                // Hash raw bytes -> Convert to Hex -> Print
+                string hash_bytes = calculate_sha1_bytes(info_raw);
+                cout << "Info Hash: " << to_hex((unsigned char*)hash_bytes.c_str(), 20) << endl;
             }
             cout << "Piece Length: " << info_json["info"]["piece length"] << endl;
             cout << "Piece Hashes:"<<endl;
@@ -286,25 +315,8 @@ int main(int argc, char* argv[]) {
             long file_length = info_json["info"]["length"];
 
             // 2. Get Info Hash (Raw Bytes)
-            string info_hash_raw;
-            size_t index = 0;
-            // Scan for "info" key raw value
-            if (content[index] == 'd') {
-                index++;
-                while (index < content.length() && content[index] != 'e') {
-                    size_t key_len = get_element_length(content, index);
-                    string key_raw = content.substr(index, key_len);
-                    string key_str = key_raw.substr(key_raw.find(':') + 1);
-                    index += key_len;
-                    size_t val_len = get_element_length(content, index);
-                    
-                    if (key_str == "info") {
-                        info_hash_raw = calculate_sha1_raw(content.substr(index, val_len));
-                        break;
-                    }
-                    index += val_len;
-                }
-            }
+            string info_hash_raw=get_bencoded_value_raw(content, "info");
+            
 
             // 3. Prepare HTTP Request
             CURL* curl;
@@ -313,7 +325,7 @@ int main(int argc, char* argv[]) {
 
             // Build Query Parameters
             string query_params = "?";
-            query_params += "info_hash=" + url_encode(info_hash_raw);
+            query_params += "info_hash=" + url_encode(calculate_sha1_bytes(info_hash_raw));
             query_params += "&peer_id=00112233445566778899"; // Fixed 20-byte string
             query_params += "&port=6881";
             query_params += "&uploaded=0";
@@ -333,56 +345,37 @@ int main(int argc, char* argv[]) {
                 curl_easy_cleanup(curl);
             }
 
-            // 5. Parse "peers" from Response
-            // NOTE: We do NOT use decode_bencoded_value here because 'peers' contains
-            // binary data that might violate UTF-8 rules, causing the JSON library to crash.
-            // We scan manually.
-            string peers_raw;
-            index = 0;
-            if (readBuffer.length() > 0 && readBuffer[index] == 'd') {
-                index++;
-                while (index < readBuffer.length() && readBuffer[index] != 'e') {
-                    size_t key_len = get_element_length(readBuffer, index);
-                    string key_raw = readBuffer.substr(index, key_len);
-                    string key_str = key_raw.substr(key_raw.find(':') + 1);
-                    index += key_len;
-                    size_t val_len = get_element_length(readBuffer, index);
-
-                    if (key_str == "peers") {
-                        // Extract the string content directly
-                        // format is "length:binary_data", we need the binary_data part
-                        size_t colon_pos = readBuffer.find(':', index);
-                        if (colon_pos != string::npos) {
-                            // index points to "5:...", we need to skip "5:"
-                            size_t data_start = colon_pos + 1;
-                            peers_raw = readBuffer.substr(data_start, val_len - (data_start - index));
-                        }
-                        break;
-                    }
-                    index += val_len;
-                }
-            }
-
+            // // 5. Parse "peers" from Response
+            string peers_element = get_bencoded_value_raw(readBuffer, "peers");
+        
             // 6. Print Peers (IP:Port)
             // Each peer is 6 bytes: 4 bytes IP, 2 bytes Port (Big Endian)
-            for (size_t i = 0; i < peers_raw.length(); i += 6) {
-                if (i + 6 > peers_raw.length()) break;
+            if (!peers_element.empty()) {
+            // peers_element is "18:xyxyxy...". We need to strip the "18:" prefix.
+                size_t colon_pos = peers_element.find(':');
+                if (colon_pos != string::npos) {
+                    string peers_binary = peers_element.substr(colon_pos + 1);
+                    
+                    // Iterate every 6 bytes
+                    for (size_t i = 0; i < peers_binary.length(); i += 6) {
+                        if (i + 6 > peers_binary.length()) break;
+                        
+                        // (Printing Logic remains the same)
+                        unsigned char ip[4];
+                        ip[0] = peers_binary[i];
+                        ip[1] = peers_binary[i+1];
+                        ip[2] = peers_binary[i+2];
+                        ip[3] = peers_binary[i+3];
 
-                // Extract IP
-                unsigned char ip[4];
-                ip[0] = peers_raw[i];
-                ip[1] = peers_raw[i+1];
-                ip[2] = peers_raw[i+2];
-                ip[3] = peers_raw[i+3];
+                        unsigned char port_bytes[2];
+                        port_bytes[0] = peers_binary[i+4];
+                        port_bytes[1] = peers_binary[i+5];
+                        uint16_t port = (port_bytes[0] << 8) | port_bytes[1];
 
-                // Extract Port (Big Endian -> Host Endian)
-                unsigned char port_bytes[2];
-                port_bytes[0] = peers_raw[i+4];
-                port_bytes[1] = peers_raw[i+5];
-                uint16_t port = (port_bytes[0] << 8) | port_bytes[1];
-
-                cout << (int)ip[0] << "." << (int)ip[1] << "." 
-                     << (int)ip[2] << "." << (int)ip[3] << ":" << port << endl;
+                        cout << (int)ip[0] << "." << (int)ip[1] << "." 
+                            << (int)ip[2] << "." << (int)ip[3] << ":" << port << endl;
+                    }
+                }
             }
 
         } catch (const exception& e) {
