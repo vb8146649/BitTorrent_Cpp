@@ -223,6 +223,17 @@ int main(int argc, char* argv[]) {
                     index += val_len;
                 }
             }
+            cout << "Piece Length: " << info_json["info"]["piece length"] << endl;
+            cout << "Piece Hashes:"<<endl;
+            string pieces = info_json["info"]["pieces"].get<string>();
+            
+            for (size_t i = 0; i < pieces.length(); i += 20) {
+                // Slice 20 bytes
+                string piece_hash = pieces.substr(i, 20);
+                // Print as hex
+                cout << to_hex(reinterpret_cast<const unsigned char*>(piece_hash.c_str()), 20) << endl;
+            }
+
         } catch (const exception& e) {
             cerr << "Error parsing torrent file: " << e.what() << endl;
             return 1;
