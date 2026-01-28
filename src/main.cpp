@@ -5,11 +5,46 @@
 #include <cstdlib>
 #include <fstream>
 #include <openssl/sha.h>
-
+#include <arpa/inet.h> // For inet_ntop (IP formatting)
+#include <curl/curl.h>
 #include "lib/nlohmann/json.hpp"
 
 using json = nlohmann::json;
 using namespace std;
+
+// We need this because the Tracker expects URL-encoded RAW bytes, not Hex.
+string calculate_sha1_raw(const string& input) {
+    unsigned char hash[SHA_DIGEST_LENGTH];
+    SHA1(reinterpret_cast<const unsigned char*>(input.c_str()), input.length(), hash);
+    return string(reinterpret_cast<char*>(hash), SHA_DIGEST_LENGTH);
+}
+
+// --- Helper: URL Encode a string ---
+string url_encode(const string& value) {
+    ostringstream escaped;
+    escaped.fill('0');
+    escaped << hex;
+
+    for (string::const_iterator i = value.begin(); i != value.end(); ++i) {
+        string::value_type c = (*i);
+        // Keep alphanumeric and other safe characters
+        if (isalnum((unsigned char)c) || c == '-' || c == '_' || c == '.' || c == '~') {
+            escaped << c;
+        } else {
+            // Encode others as %XX
+            escaped << uppercase;
+            escaped << '%' << setw(2) << int((unsigned char)c);
+            escaped << nouppercase;
+        }
+    }
+    return escaped.str();
+}
+
+// --- Helper: Write Callback for CURL ---
+size_t WriteCallback(void* contents, size_t size, size_t nmemb, void* userp) {
+    ((std::string*)userp)->append((char*)contents, size * nmemb);
+    return size * nmemb;
+}
 
 // --- Helper: Convert Binary Hash to Hex String ---
 string to_hex(const unsigned char* hash, size_t length) {
@@ -236,6 +271,122 @@ int main(int argc, char* argv[]) {
 
         } catch (const exception& e) {
             cerr << "Error parsing torrent file: " << e.what() << endl;
+            return 1;
+        }
+    } else if (command == "peers") {
+        string filename = argv[2];
+        ifstream file(filename, ios::binary);
+        if (!file.is_open()) return 1;
+        string content((istreambuf_iterator<char>(file)), istreambuf_iterator<char>());
+
+        try {
+            // 1. Get General Info (Tracker URL, File Length)
+            json info_json = decode_bencoded_value(content);
+            string tracker_url = info_json["announce"].get<string>();
+            long file_length = info_json["info"]["length"];
+
+            // 2. Get Info Hash (Raw Bytes)
+            string info_hash_raw;
+            size_t index = 0;
+            // Scan for "info" key raw value
+            if (content[index] == 'd') {
+                index++;
+                while (index < content.length() && content[index] != 'e') {
+                    size_t key_len = get_element_length(content, index);
+                    string key_raw = content.substr(index, key_len);
+                    string key_str = key_raw.substr(key_raw.find(':') + 1);
+                    index += key_len;
+                    size_t val_len = get_element_length(content, index);
+                    
+                    if (key_str == "info") {
+                        info_hash_raw = calculate_sha1_raw(content.substr(index, val_len));
+                        break;
+                    }
+                    index += val_len;
+                }
+            }
+
+            // 3. Prepare HTTP Request
+            CURL* curl;
+            CURLcode res;
+            string readBuffer;
+
+            // Build Query Parameters
+            string query_params = "?";
+            query_params += "info_hash=" + url_encode(info_hash_raw);
+            query_params += "&peer_id=00112233445566778899"; // Fixed 20-byte string
+            query_params += "&port=6881";
+            query_params += "&uploaded=0";
+            query_params += "&downloaded=0";
+            query_params += "&left=" + to_string(file_length);
+            query_params += "&compact=1";
+
+            string full_url = tracker_url + query_params;
+
+            // 4. Send GET Request via libcurl
+            curl = curl_easy_init();
+            if (curl) {
+                curl_easy_setopt(curl, CURLOPT_URL, full_url.c_str());
+                curl_easy_setopt(curl, CURLOPT_WRITEFUNCTION, WriteCallback);
+                curl_easy_setopt(curl, CURLOPT_WRITEDATA, &readBuffer);
+                res = curl_easy_perform(curl);
+                curl_easy_cleanup(curl);
+            }
+
+            // 5. Parse "peers" from Response
+            // NOTE: We do NOT use decode_bencoded_value here because 'peers' contains
+            // binary data that might violate UTF-8 rules, causing the JSON library to crash.
+            // We scan manually.
+            string peers_raw;
+            index = 0;
+            if (readBuffer.length() > 0 && readBuffer[index] == 'd') {
+                index++;
+                while (index < readBuffer.length() && readBuffer[index] != 'e') {
+                    size_t key_len = get_element_length(readBuffer, index);
+                    string key_raw = readBuffer.substr(index, key_len);
+                    string key_str = key_raw.substr(key_raw.find(':') + 1);
+                    index += key_len;
+                    size_t val_len = get_element_length(readBuffer, index);
+
+                    if (key_str == "peers") {
+                        // Extract the string content directly
+                        // format is "length:binary_data", we need the binary_data part
+                        size_t colon_pos = readBuffer.find(':', index);
+                        if (colon_pos != string::npos) {
+                            // index points to "5:...", we need to skip "5:"
+                            size_t data_start = colon_pos + 1;
+                            peers_raw = readBuffer.substr(data_start, val_len - (data_start - index));
+                        }
+                        break;
+                    }
+                    index += val_len;
+                }
+            }
+
+            // 6. Print Peers (IP:Port)
+            // Each peer is 6 bytes: 4 bytes IP, 2 bytes Port (Big Endian)
+            for (size_t i = 0; i < peers_raw.length(); i += 6) {
+                if (i + 6 > peers_raw.length()) break;
+
+                // Extract IP
+                unsigned char ip[4];
+                ip[0] = peers_raw[i];
+                ip[1] = peers_raw[i+1];
+                ip[2] = peers_raw[i+2];
+                ip[3] = peers_raw[i+3];
+
+                // Extract Port (Big Endian -> Host Endian)
+                unsigned char port_bytes[2];
+                port_bytes[0] = peers_raw[i+4];
+                port_bytes[1] = peers_raw[i+5];
+                uint16_t port = (port_bytes[0] << 8) | port_bytes[1];
+
+                cout << (int)ip[0] << "." << (int)ip[1] << "." 
+                     << (int)ip[2] << "." << (int)ip[3] << ":" << port << endl;
+            }
+
+        } catch (const exception& e) {
+            cerr << "Error: " << e.what() << endl;
             return 1;
         }
     } else {
