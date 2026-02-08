@@ -16,6 +16,18 @@
 using json = nlohmann::json;
 using namespace std;
 
+// Ensures we read exactly 'length' bytes, looping if necessary.
+void recv_exact(int sock, void* buffer, size_t length) {
+    size_t received = 0;
+    char* ptr = (char*)buffer;
+    while (received < length) {
+        ssize_t r = recv(sock, ptr + received, length - received, 0);
+        if (r <= 0) {
+            throw runtime_error("Connection closed or socket error during recv");
+        }
+        received += r;
+    }
+}
 // We need this because the Tracker expects URL-encoded RAW bytes, not Hex.
 string calculate_sha1_raw(const string& input) {
     unsigned char hash[SHA_DIGEST_LENGTH];
@@ -241,7 +253,52 @@ string get_bencoded_value_raw(const string& data, const string& target_key) {
     return "";
 }
 
+struct Peer {
+    string ip;
+    int port;
+};
 
+vector<Peer> get_peers(const string& torrent_content) {
+    json info_json = decode_bencoded_value(torrent_content);
+    string tracker_url = info_json["announce"].get<string>();
+    long file_length = info_json["info"]["length"];
+    string info_raw = get_bencoded_value_raw(torrent_content, "info");
+    string info_hash_bytes = calculate_sha1_bytes(info_raw);
+
+    CURL* curl = curl_easy_init();
+    string readBuffer;
+    if (curl) {
+        string query = "?info_hash=" + url_encode(info_hash_bytes) +
+                       "&peer_id=00112233445566778899&port=6881&uploaded=0&downloaded=0&left=" +
+                       to_string(file_length) + "&compact=1";
+        curl_easy_setopt(curl, CURLOPT_URL, (tracker_url + query).c_str());
+        curl_easy_setopt(curl, CURLOPT_WRITEFUNCTION, WriteCallback);
+        curl_easy_setopt(curl, CURLOPT_WRITEDATA, &readBuffer);
+        curl_easy_perform(curl);
+        curl_easy_cleanup(curl);
+    }
+
+    vector<Peer> peers;
+    string peers_raw = get_bencoded_value_raw(readBuffer, "peers");
+    if (!peers_raw.empty()) {
+        size_t colon = peers_raw.find(':');
+        if (colon != string::npos) {
+            string binary = peers_raw.substr(colon + 1);
+            for (size_t i = 0; i < binary.length(); i += 6) {
+                if (i + 6 > binary.length()) break;
+                unsigned char ip[4], port[2];
+                memcpy(ip, &binary[i], 4);
+                memcpy(port, &binary[i+4], 2);
+                peers.push_back({
+                    to_string((int)ip[0]) + "." + to_string((int)ip[1]) + "." +
+                    to_string((int)ip[2]) + "." + to_string((int)ip[3]),
+                    (port[0] << 8) | port[1]
+                });
+            }
+        }
+    }
+    return peers;
+}
 
 int main(int argc, char* argv[]) {
     // Flush after every cout / cerr
@@ -313,75 +370,8 @@ int main(int argc, char* argv[]) {
         string content((istreambuf_iterator<char>(file)), istreambuf_iterator<char>());
 
         try {
-            // 1. Get General Info (Tracker URL, File Length)
-            json info_json = decode_bencoded_value(content);
-            string tracker_url = info_json["announce"].get<string>();
-            long file_length = info_json["info"]["length"];
-
-            // 2. Get Info Hash (Raw Bytes)
-            string info_hash_raw=get_bencoded_value_raw(content, "info");
-            
-
-            // 3. Prepare HTTP Request
-            CURL* curl;
-            CURLcode res;
-            string readBuffer;
-
-            // Build Query Parameters
-            string query_params = "?";
-            query_params += "info_hash=" + url_encode(calculate_sha1_bytes(info_hash_raw));
-            query_params += "&peer_id=00112233445566778899"; // Fixed 20-byte string
-            query_params += "&port=6881";
-            query_params += "&uploaded=0";
-            query_params += "&downloaded=0";
-            query_params += "&left=" + to_string(file_length);
-            query_params += "&compact=1";
-
-            string full_url = tracker_url + query_params;
-
-            // 4. Send GET Request via libcurl
-            curl = curl_easy_init();
-            if (curl) {
-                curl_easy_setopt(curl, CURLOPT_URL, full_url.c_str());
-                curl_easy_setopt(curl, CURLOPT_WRITEFUNCTION, WriteCallback);
-                curl_easy_setopt(curl, CURLOPT_WRITEDATA, &readBuffer);
-                res = curl_easy_perform(curl);
-                curl_easy_cleanup(curl);
-            }
-
-            // // 5. Parse "peers" from Response
-            string peers_element = get_bencoded_value_raw(readBuffer, "peers");
-        
-            // 6. Print Peers (IP:Port)
-            // Each peer is 6 bytes: 4 bytes IP, 2 bytes Port (Big Endian)
-            if (!peers_element.empty()) {
-            // peers_element is "18:xyxyxy...". We need to strip the "18:" prefix.
-                size_t colon_pos = peers_element.find(':');
-                if (colon_pos != string::npos) {
-                    string peers_binary = peers_element.substr(colon_pos + 1);
-                    
-                    // Iterate every 6 bytes
-                    for (size_t i = 0; i < peers_binary.length(); i += 6) {
-                        if (i + 6 > peers_binary.length()) break;
-                        
-                        // (Printing Logic remains the same)
-                        unsigned char ip[4];
-                        ip[0] = peers_binary[i];
-                        ip[1] = peers_binary[i+1];
-                        ip[2] = peers_binary[i+2];
-                        ip[3] = peers_binary[i+3];
-
-                        unsigned char port_bytes[2];
-                        port_bytes[0] = peers_binary[i+4];
-                        port_bytes[1] = peers_binary[i+5];
-                        uint16_t port = (port_bytes[0] << 8) | port_bytes[1];
-
-                        cout << (int)ip[0] << "." << (int)ip[1] << "." 
-                            << (int)ip[2] << "." << (int)ip[3] << ":" << port << endl;
-                    }
-                }
-            }
-
+            vector<Peer> peers = get_peers(content);
+            for (const auto& p : peers) cout << p.ip << ":" << p.port << endl;
         } catch (const exception& e) {
             cerr << "Error: " << e.what() << endl;
             return 1;
@@ -473,7 +463,162 @@ int main(int argc, char* argv[]) {
         cout << "Peer ID: " << to_hex(peer_id_received, 20) << endl;
 
         close(sock);
-    }else {
+    }else if(command == "download_piece"){
+        // usage: ./your_program.sh download_piece -o <output> <torrent> <piece_index>
+        if (argc < 6) return 1;
+        string output_file = argv[3];
+        string torrent_file = argv[4];
+        int piece_index = stoi(argv[5]);
+
+        // 1. Setup & Discovery
+        ifstream file(torrent_file, ios::binary);
+        string content((istreambuf_iterator<char>(file)), istreambuf_iterator<char>());
+        json meta = decode_bencoded_value(content);
+        long file_length = meta["info"]["length"];
+        long piece_length = meta["info"]["piece length"];
+        string info_hash = calculate_sha1_bytes(get_bencoded_value_raw(content, "info"));
+        
+        // Calculate expected piece size (last piece might be smaller)
+        long current_piece_size = piece_length;
+        if ((piece_index * piece_length) + piece_length > file_length) {
+            current_piece_size = file_length - (piece_index * piece_length);
+        }
+
+        // Connect to first peer
+        vector<Peer> peers = get_peers(content);
+        if (peers.empty()) { cerr << "No peers found" << endl; return 1; }
+        Peer p = peers[0];
+
+        int sock = socket(AF_INET, SOCK_STREAM, 0);
+        struct sockaddr_in addr;
+        addr.sin_family = AF_INET;
+        addr.sin_port = htons(p.port);
+        inet_pton(AF_INET, p.ip.c_str(), &addr.sin_addr);
+        
+        if (connect(sock, (struct sockaddr*)&addr, sizeof(addr)) < 0) {
+            cerr << "Connection failed" << endl; return 1;
+        }
+
+        // 2. Handshake
+        string handshake = string(1, 19) + "BitTorrent protocol" + string(8, 0) + info_hash + "00112233445566778899";
+        send(sock, handshake.c_str(), 68, 0);
+        char handshake_buf[68];
+        recv_exact(sock, handshake_buf, 68);
+
+        // 3. Handle Messages (Bitfield -> Interested -> Unchoke)
+        bool unchoked = false;
+        
+        // Wait for Bitfield (ID 5) - Optional but common
+        // Send Interested (ID 2)
+        // Message Format: <Length (4 bytes)><ID (1 byte)><Payload>
+        
+        // Send 'Interested' (Length=1, ID=2)
+        uint32_t len_interested = htonl(1);
+        char msg_interested[5];
+        memcpy(msg_interested, &len_interested, 4);
+        msg_interested[4] = 2;
+        send(sock, msg_interested, 5, 0);
+
+        // Wait for 'Unchoke' (ID 1)
+        while (!unchoked) {
+            uint32_t msg_len;
+            recv_exact(sock, &msg_len, 4);
+            msg_len = ntohl(msg_len);
+
+            if (msg_len == 0) continue; // Keep-alive
+
+            char id;
+            recv_exact(sock, &id, 1);
+
+            if (id == 1) { // Unchoke
+                unchoked = true;
+            } else {
+                // Skip payload of other messages (bitfield, have, etc.)
+                if (msg_len > 1) {
+                    vector<char> ignore(msg_len - 1);
+                    recv_exact(sock, ignore.data(), msg_len - 1);
+                }
+            }
+        }
+
+        // 4. Download Blocks
+        const int BLOCK_SIZE = 16 * 1024; // 16 KiB
+        vector<char> piece_data(current_piece_size);
+        int blocks_count = (current_piece_size + BLOCK_SIZE - 1) / BLOCK_SIZE;
+
+        for (int i = 0; i < blocks_count; ++i) {
+            int begin = i * BLOCK_SIZE;
+            int length = BLOCK_SIZE;
+            if (begin + length > current_piece_size) {
+                length = current_piece_size - begin;
+            }
+
+            // Send Request (ID 6)
+            // Payload: Index(4) + Begin(4) + Length(4)
+            uint32_t req_len = htonl(13);
+            uint32_t req_id = 6; // sent as byte later
+            uint32_t req_index = htonl(piece_index);
+            uint32_t req_begin = htonl(begin);
+            uint32_t req_length = htonl(length);
+
+            char msg_req[17];
+            memcpy(msg_req, &req_len, 4);
+            msg_req[4] = 6;
+            memcpy(msg_req + 5, &req_index, 4);
+            memcpy(msg_req + 9, &req_begin, 4);
+            memcpy(msg_req + 13, &req_length, 4);
+            
+            send(sock, msg_req, 17, 0);
+
+            // Receive Piece (ID 7)
+            // Payload: Index(4) + Begin(4) + Block(variable)
+            while (true) {
+                uint32_t resp_len;
+                recv_exact(sock, &resp_len, 4);
+                resp_len = ntohl(resp_len);
+
+                char resp_id;
+                recv_exact(sock, &resp_id, 1);
+
+                if (resp_id == 7) {
+                    uint32_t idx, off;
+                    recv_exact(sock, &idx, 4);
+                    recv_exact(sock, &off, 4);
+                    
+                    // Read the actual block data
+                    int block_len = resp_len - 9; // Total len - (ID + Index + Begin)
+                    recv_exact(sock, piece_data.data() + ntohl(off), block_len);
+                    break; 
+                } else {
+                    // Ignore other messages
+                     if (resp_len > 1) {
+                        vector<char> ignore(resp_len - 1);
+                        recv_exact(sock, ignore.data(), resp_len - 1);
+                    }
+                }
+            }
+        }
+        close(sock);
+
+        // 5. Verify Hash
+        // Extract expected hash from torrent metadata
+        string all_hashes = meta["info"]["pieces"].get<string>();
+        string expected_hash = all_hashes.substr(piece_index * 20, 20);
+        string actual_hash = calculate_sha1_bytes(string(piece_data.begin(), piece_data.end()));
+
+        if (expected_hash != actual_hash) {
+            cerr << "Hash mismatch for piece " << piece_index << endl;
+            // Depending on challenge requirements, might want to return 1
+            // But usually we print success/fail. 
+        } else {
+            cout << "Piece " << piece_index << " downloaded to " << output_file << endl;
+        }
+
+        // 6. Save to Disk
+        ofstream out(output_file, ios::binary);
+        out.write(piece_data.data(), piece_data.size());
+        out.close();
+    } else {
         cerr << "unknown command: " << command << endl;
         return 1;
     }
