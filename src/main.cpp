@@ -6,6 +6,10 @@
 #include <fstream>
 #include <openssl/sha.h>
 #include <arpa/inet.h> // For inet_ntop (IP formatting)
+#include <sys/socket.h> // Required for sockets
+#include <netinet/in.h> // Required for sockaddr_in
+#include <unistd.h>     // Required for close()
+#include <cstring>      // Required for memcpy/memset
 #include <curl/curl.h>
 #include "lib/nlohmann/json.hpp"
 
@@ -382,7 +386,94 @@ int main(int argc, char* argv[]) {
             cerr << "Error: " << e.what() << endl;
             return 1;
         }
-    } else {
+    } else if(command=="handshake"){
+        if (argc < 4) {
+            cerr << "Usage: " << argv[0] << " handshake <torrent_file> <peer_ip>:<peer_port>" << endl;
+            return 1;
+        }
+
+        string filename = argv[2];
+        string peer_address = argv[3];
+
+        // 1. Parse IP and Port
+        size_t colon_pos = peer_address.find(':');
+        if (colon_pos == string::npos) return 1;
+        string ip_str = peer_address.substr(0, colon_pos);
+        int port = stoi(peer_address.substr(colon_pos + 1));
+
+        // 2. Read Torrent File & Calculate Info Hash
+        ifstream file(filename, ios::binary);
+        if (!file.is_open()) return 1;
+        string content((istreambuf_iterator<char>(file)), istreambuf_iterator<char>());
+
+        string info_raw = get_bencoded_value_raw(content, "info");
+        string info_hash_bytes = calculate_sha1_bytes(info_raw);
+
+        // 3. Establish TCP Connection
+        int sock = socket(AF_INET, SOCK_STREAM, 0);
+        if (sock < 0) {
+            perror("Socket creation failed");
+            return 1;
+        }
+
+        struct sockaddr_in server_addr;
+        memset(&server_addr, 0, sizeof(server_addr));
+        server_addr.sin_family = AF_INET;
+        server_addr.sin_port = htons(port);
+        
+        if (inet_pton(AF_INET, ip_str.c_str(), &server_addr.sin_addr) <= 0) {
+            cerr << "Invalid address/ Address not supported" << endl;
+            return 1;
+        }
+
+        if (connect(sock, (struct sockaddr *)&server_addr, sizeof(server_addr)) < 0) {
+            perror("Connection Failed");
+            return 1;
+        }
+
+        // 4. Construct Handshake Message
+        // Total size: 1 + 19 + 8 + 20 + 20 = 68 bytes
+        char handshake_msg[68];
+        
+        // A. Protocol String Length (19)
+        handshake_msg[0] = 19;
+        
+        // B. Protocol String
+        memcpy(&handshake_msg[1], "BitTorrent protocol", 19);
+        
+        // C. Reserved Bytes (8 zeros)
+        memset(&handshake_msg[20], 0, 8);
+        
+        // D. Info Hash (20 bytes)
+        memcpy(&handshake_msg[28], info_hash_bytes.c_str(), 20);
+        
+        // E. Peer ID (20 bytes - using our dummy ID)
+        string my_peer_id = "00112233445566778899";
+        memcpy(&handshake_msg[48], my_peer_id.c_str(), 20);
+
+        // 5. Send Handshake
+        send(sock, handshake_msg, 68, 0);
+
+        // 6. Receive Handshake Response
+        char buffer[68];
+        // Ensure we receive the full handshake (simple blocking recv for this challenge)
+        ssize_t received = recv(sock, buffer, 68, 0);
+        
+        if (received < 68) {
+            cerr << "Error: Invalid handshake response length" << endl;
+            close(sock);
+            return 1;
+        }
+
+        // 7. Extract Peer ID (Last 20 bytes)
+        // Offset 48 is where the Peer ID starts in the response
+        unsigned char peer_id_received[20];
+        memcpy(peer_id_received, &buffer[48], 20);
+
+        cout << "Peer ID: " << to_hex(peer_id_received, 20) << endl;
+
+        close(sock);
+    }else {
         cerr << "unknown command: " << command << endl;
         return 1;
     }
