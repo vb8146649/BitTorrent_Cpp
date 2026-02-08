@@ -618,6 +618,128 @@ int main(int argc, char* argv[]) {
         ofstream out(output_file, ios::binary);
         out.write(piece_data.data(), piece_data.size());
         out.close();
+    } else if (command == "download") {
+        // usage: ./your_program.sh download -o <output> <torrent>
+        if (argc < 5) return 1;
+        string output_file = argv[3];
+        string torrent_file = argv[4];
+
+        // 1. Setup
+        ifstream file(torrent_file, ios::binary);
+        string content((istreambuf_iterator<char>(file)), istreambuf_iterator<char>());
+        json meta = decode_bencoded_value(content);
+        long file_length = meta["info"]["length"];
+        long piece_length = meta["info"]["piece length"];
+        string info_hash = calculate_sha1_bytes(get_bencoded_value_raw(content, "info"));
+        string all_hashes = meta["info"]["pieces"].get<string>();
+
+        // 2. Connect
+        vector<Peer> peers = get_peers(content);
+        if (peers.empty()) return 1;
+        Peer p = peers[0];
+
+        int sock = socket(AF_INET, SOCK_STREAM, 0);
+        struct sockaddr_in addr;
+        addr.sin_family = AF_INET;
+        addr.sin_port = htons(p.port);
+        inet_pton(AF_INET, p.ip.c_str(), &addr.sin_addr);
+        if (connect(sock, (struct sockaddr*)&addr, sizeof(addr)) < 0) return 1;
+
+        // 3. Handshake
+        string handshake = string(1, 19) + "BitTorrent protocol" + string(8, 0) + info_hash + "00112233445566778899";
+        send(sock, handshake.c_str(), 68, 0);
+        char handshake_buf[68];
+        recv_exact(sock, handshake_buf, 68);
+
+        // 4. Interested/Unchoke
+        uint32_t len_interested = htonl(1);
+        char msg_interested[5];
+        memcpy(msg_interested, &len_interested, 4);
+        msg_interested[4] = 2;
+        send(sock, msg_interested, 5, 0);
+
+        bool unchoked = false;
+        while (!unchoked) {
+            uint32_t msg_len;
+            recv_exact(sock, &msg_len, 4);
+            msg_len = ntohl(msg_len);
+            if (msg_len == 0) continue; 
+            char id;
+            recv_exact(sock, &id, 1);
+            if (id == 1) unchoked = true;
+            else if (msg_len > 1) {
+                vector<char> ignore(msg_len - 1);
+                recv_exact(sock, ignore.data(), msg_len - 1);
+            }
+        }
+
+        // 5. Download Loop
+        ofstream out(output_file, ios::binary);
+        int num_pieces = (file_length + piece_length - 1) / piece_length;
+
+        for (int piece_index = 0; piece_index < num_pieces; ++piece_index) {
+            long current_piece_size = piece_length;
+            if (piece_index == num_pieces - 1) {
+                current_piece_size = file_length - (piece_index * piece_length);
+            }
+
+            vector<char> piece_data(current_piece_size);
+            const int BLOCK_SIZE = 16 * 1024;
+            int blocks_count = (current_piece_size + BLOCK_SIZE - 1) / BLOCK_SIZE;
+
+            for (int i = 0; i < blocks_count; ++i) {
+                int begin = i * BLOCK_SIZE;
+                int length = BLOCK_SIZE;
+                if (begin + length > current_piece_size) length = current_piece_size - begin;
+
+                // Send Request
+                uint32_t req_len = htonl(13), req_id = 6, req_index = htonl(piece_index), req_begin = htonl(begin), req_length = htonl(length);
+                char msg_req[17];
+                memcpy(msg_req, &req_len, 4);
+                msg_req[4] = 6;
+                memcpy(msg_req + 5, &req_index, 4);
+                memcpy(msg_req + 9, &req_begin, 4);
+                memcpy(msg_req + 13, &req_length, 4);
+                send(sock, msg_req, 17, 0);
+
+                // Read Block
+                while (true) {
+                    uint32_t resp_len;
+                    recv_exact(sock, &resp_len, 4);
+                    resp_len = ntohl(resp_len);
+                    char resp_id;
+                    recv_exact(sock, &resp_id, 1);
+                    if (resp_id == 7) {
+                        uint32_t idx, off;
+                        recv_exact(sock, &idx, 4);
+                        recv_exact(sock, &off, 4);
+                        recv_exact(sock, piece_data.data() + ntohl(off), resp_len - 9);
+                        break;
+                    } else if (resp_len > 1) {
+                        vector<char> ignore(resp_len - 1);
+                        recv_exact(sock, ignore.data(), resp_len - 1);
+                    }
+                }
+            }
+
+            // Verify Hash
+            string expected_hash = all_hashes.substr(piece_index * 20, 20);
+            string actual_hash = calculate_sha1_bytes(string(piece_data.begin(), piece_data.end()));
+            
+            if (expected_hash != actual_hash) {
+                cerr << "Hash mismatch for piece " << piece_index << endl;
+                close(sock);
+                return 1;
+            }
+            
+            // Append to file
+            out.write(piece_data.data(), piece_data.size());
+            cout << "Downloaded piece " << piece_index << endl;
+        }
+
+        out.close();
+        close(sock);
+        cout << "Download complete: " << output_file << endl;
     } else {
         cerr << "unknown command: " << command << endl;
         return 1;
