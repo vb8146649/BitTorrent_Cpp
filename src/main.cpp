@@ -1271,6 +1271,349 @@ int main(int argc, char* argv[]) {
         }
 
         close(sock);
+    } else if (command == "magnet_download_piece") {
+        if (argc < 6) return 1;
+        string output_file = argv[3];
+        string magnet_link = argv[4];
+        int piece_index = stoi(argv[5]);
+
+        // 1. Parse Magnet Link
+        string prefix = "magnet:?";
+        if (magnet_link.find(prefix) != 0) return 1;
+
+        string query = magnet_link.substr(prefix.length());
+        string xt, tr;
+        size_t start = 0;
+
+        while (start < query.length()) {
+            size_t end = query.find('&', start);
+            if (end == string::npos) end = query.length();
+
+            string param = query.substr(start, end - start);
+            size_t equals_pos = param.find('=');
+            if (equals_pos != string::npos) {
+                string key = param.substr(0, equals_pos);
+                string val = param.substr(equals_pos + 1);
+
+                if (key == "xt" && val.find("urn:btih:") == 0) {
+                    xt = val.substr(9);
+                } else if (key == "tr") {
+                    tr = url_decode(val);
+                }
+            }
+            start = end + 1;
+        }
+
+        string info_hash_bytes = hex_decode(xt);
+
+        // 2. Fetch Peers via HTTP Tracker GET
+        CURL* curl = curl_easy_init();
+        string readBuffer;
+        if (curl) {
+            string url_query = "?info_hash=" + url_encode(info_hash_bytes) +
+                               "&peer_id=00112233445566778899&port=6881&uploaded=0&downloaded=0&left=999&compact=1";
+            
+            curl_easy_setopt(curl, CURLOPT_URL, (tr + url_query).c_str());
+            curl_easy_setopt(curl, CURLOPT_WRITEFUNCTION, WriteCallback);
+            curl_easy_setopt(curl, CURLOPT_WRITEDATA, &readBuffer);
+            curl_easy_perform(curl);
+            curl_easy_cleanup(curl);
+        }
+
+        vector<Peer> peers;
+        string peers_raw = get_bencoded_value_raw(readBuffer, "peers");
+        if (!peers_raw.empty()) {
+            size_t colon = peers_raw.find(':');
+            if (colon != string::npos) {
+                string binary = peers_raw.substr(colon + 1);
+                for (size_t i = 0; i < binary.length(); i += 6) {
+                    if (i + 6 > binary.length()) break;
+                    unsigned char ip[4], port_bytes[2];
+                    memcpy(ip, &binary[i], 4);
+                    memcpy(port_bytes, &binary[i+4], 2);
+                    
+                    peers.push_back({
+                        to_string((int)ip[0]) + "." + to_string((int)ip[1]) + "." +
+                        to_string((int)ip[2]) + "." + to_string((int)ip[3]),
+                        (port_bytes[0] << 8) | port_bytes[1]
+                    });
+                }
+            }
+        }
+
+        if (peers.empty()) {
+            cerr << "No peers found." << endl;
+            return 1;
+        }
+
+        Peer p = peers[0];
+
+        // 3. Establish TCP Connection & Send Base Handshake
+        int sock = socket(AF_INET, SOCK_STREAM, 0);
+        struct sockaddr_in addr;
+        addr.sin_family = AF_INET;
+        addr.sin_port = htons(p.port);
+        inet_pton(AF_INET, p.ip.c_str(), &addr.sin_addr);
+
+        if (connect(sock, (struct sockaddr*)&addr, sizeof(addr)) < 0) return 1;
+
+        char handshake_msg[68];
+        handshake_msg[0] = 19;
+        memcpy(&handshake_msg[1], "BitTorrent protocol", 19);
+        memset(&handshake_msg[20], 0, 8);
+        handshake_msg[25] = 0x10; // Indicate extension support
+        memcpy(&handshake_msg[28], info_hash_bytes.c_str(), 20);
+        string my_peer_id = "00112233445566778899";
+        memcpy(&handshake_msg[48], my_peer_id.c_str(), 20);
+
+        send(sock, handshake_msg, 68, 0);
+
+        char response_buf[68];
+        recv_exact(sock, response_buf, 68);
+
+        // 4. Wait for Bitfield
+        uint32_t msg_len;
+        recv_exact(sock, &msg_len, 4);
+        msg_len = ntohl(msg_len);
+        if (msg_len > 0) {
+            char id;
+            recv_exact(sock, &id, 1);
+            if (msg_len > 1) {
+                vector<char> payload(msg_len - 1);
+                recv_exact(sock, payload.data(), msg_len - 1);
+            }
+        }
+
+        long file_length = 0;
+        long piece_length = 0;
+        string all_hashes = "";
+
+        if (response_buf[25] & 0x10) {
+            // 5. Send our Extension Handshake
+            string ext_payload = "d1:md11:ut_metadatai1eee";
+            uint32_t ext_len = htonl(2 + ext_payload.length());
+            vector<char> ext_msg(4 + 2 + ext_payload.length());
+            memcpy(ext_msg.data(), &ext_len, 4);
+            ext_msg[4] = 20;
+            ext_msg[5] = 0;
+            memcpy(ext_msg.data() + 6, ext_payload.c_str(), ext_payload.length());
+            send(sock, ext_msg.data(), ext_msg.size(), 0);
+
+            // 6. Receive Peer's Extension Handshake
+            int peer_metadata_id = -1;
+            while (true) {
+                uint32_t incoming_len;
+                recv_exact(sock, &incoming_len, 4);
+                incoming_len = ntohl(incoming_len);
+
+                if (incoming_len == 0) continue;
+
+                char msg_id;
+                recv_exact(sock, &msg_id, 1);
+
+                if (msg_id == 20) {
+                    char ext_id;
+                    recv_exact(sock, &ext_id, 1);
+
+                    if (ext_id == 0) {
+                        size_t dict_len = incoming_len - 2;
+                        vector<char> dict_buf(dict_len);
+                        recv_exact(sock, dict_buf.data(), dict_len);
+
+                        string dict_str(dict_buf.begin(), dict_buf.end());
+                        json ext_json = decode_bencoded_value(dict_str);
+
+                        if (ext_json.contains("m") && ext_json["m"].contains("ut_metadata")) {
+                            peer_metadata_id = ext_json["m"]["ut_metadata"].get<int>();
+                        }
+                        break;
+                    } else {
+                        if (incoming_len > 2) {
+                            vector<char> ignore(incoming_len - 2);
+                            recv_exact(sock, ignore.data(), incoming_len - 2);
+                        }
+                    }
+                } else {
+                    if (incoming_len > 1) {
+                        vector<char> ignore(incoming_len - 1);
+                        recv_exact(sock, ignore.data(), incoming_len - 1);
+                    }
+                }
+            }
+
+            // 7. Send Metadata Request Message
+            if (peer_metadata_id != -1) {
+                string metadata_req_payload = "d8:msg_typei0e5:piecei0ee";
+                uint32_t req_msg_len = htonl(2 + metadata_req_payload.length());
+                
+                vector<char> req_msg(4 + 2 + metadata_req_payload.length());
+                memcpy(req_msg.data(), &req_msg_len, 4);
+                req_msg[4] = 20; 
+                req_msg[5] = (char)peer_metadata_id; 
+                memcpy(req_msg.data() + 6, metadata_req_payload.c_str(), metadata_req_payload.length());
+                
+                send(sock, req_msg.data(), req_msg.size(), 0);
+
+                // 8. Receive Metadata Data Message
+                while (true) {
+                    uint32_t incoming_len;
+                    recv_exact(sock, &incoming_len, 4);
+                    incoming_len = ntohl(incoming_len);
+
+                    if (incoming_len == 0) continue; // Keep-alive
+
+                    char msg_id;
+                    recv_exact(sock, &msg_id, 1);
+
+                    if (msg_id == 20) {
+                        char ext_id;
+                        recv_exact(sock, &ext_id, 1);
+
+                        if (ext_id == 1) { 
+                            size_t payload_len = incoming_len - 2;
+                            vector<char> payload_buf(payload_len);
+                            recv_exact(sock, payload_buf.data(), payload_len);
+
+                            string payload_str(payload_buf.begin(), payload_buf.end());
+                            size_t bencode_end_index = 0;
+                            json ext_dict = decode_helper(payload_str, bencode_end_index);
+
+                            if (ext_dict.contains("msg_type") && ext_dict["msg_type"] == 1) {
+                                string raw_metadata = payload_str.substr(bencode_end_index);
+                                json info_json = decode_bencoded_value(raw_metadata);
+
+                                if (info_json.contains("length")) {
+                                    file_length = info_json["length"].get<long>();
+                                } else if (info_json.contains("files")) {
+                                    for (auto& f : info_json["files"]) {
+                                        file_length += f["length"].get<long>();
+                                    }
+                                }
+                                piece_length = info_json["piece length"].get<long>();
+                                all_hashes = info_json["pieces"].get<string>();
+                                break; 
+                            }
+                        } else {
+                            if (incoming_len > 2) {
+                                vector<char> ignore(incoming_len - 2);
+                                recv_exact(sock, ignore.data(), incoming_len - 2);
+                            }
+                        }
+                    } else {
+                        if (incoming_len > 1) {
+                            vector<char> ignore(incoming_len - 1);
+                            recv_exact(sock, ignore.data(), incoming_len - 1);
+                        }
+                    }
+                }
+            }
+        }
+
+        // 9. Download the piece blocks
+        long current_piece_size = piece_length;
+        if ((piece_index * piece_length) + piece_length > file_length) {
+            current_piece_size = file_length - (piece_index * piece_length);
+        }
+
+        // Send 'Interested'
+        uint32_t len_interested = htonl(1);
+        char msg_interested[5];
+        memcpy(msg_interested, &len_interested, 4);
+        msg_interested[4] = 2;
+        send(sock, msg_interested, 5, 0);
+
+        // Wait for 'Unchoke'
+        bool unchoked = false;
+        while (!unchoked) {
+            uint32_t incoming_len;
+            recv_exact(sock, &incoming_len, 4);
+            incoming_len = ntohl(incoming_len);
+
+            if (incoming_len == 0) continue;
+
+            char id;
+            recv_exact(sock, &id, 1);
+
+            if (id == 1) {
+                unchoked = true;
+            } else {
+                if (incoming_len > 1) {
+                    vector<char> ignore(incoming_len - 1);
+                    recv_exact(sock, ignore.data(), incoming_len - 1);
+                }
+            }
+        }
+
+        // Request blocks
+        const int BLOCK_SIZE = 16 * 1024; // 16 KiB
+        vector<char> piece_data(current_piece_size);
+        int blocks_count = (current_piece_size + BLOCK_SIZE - 1) / BLOCK_SIZE;
+
+        for (int i = 0; i < blocks_count; ++i) {
+            int begin = i * BLOCK_SIZE;
+            int length = BLOCK_SIZE;
+            if (begin + length > current_piece_size) {
+                length = current_piece_size - begin;
+            }
+
+            // Send Request (ID 6)
+            uint32_t req_len = htonl(13);
+            uint32_t req_index = htonl(piece_index);
+            uint32_t req_begin = htonl(begin);
+            uint32_t req_length = htonl(length);
+
+            char msg_req[17];
+            memcpy(msg_req, &req_len, 4);
+            msg_req[4] = 6;
+            memcpy(msg_req + 5, &req_index, 4);
+            memcpy(msg_req + 9, &req_begin, 4);
+            memcpy(msg_req + 13, &req_length, 4);
+            
+            send(sock, msg_req, 17, 0);
+
+            // Receive Piece block (ID 7)
+            while (true) {
+                uint32_t resp_len;
+                recv_exact(sock, &resp_len, 4);
+                resp_len = ntohl(resp_len);
+
+                if (resp_len == 0) continue;
+
+                char resp_id;
+                recv_exact(sock, &resp_id, 1);
+
+                if (resp_id == 7) {
+                    uint32_t idx, off;
+                    recv_exact(sock, &idx, 4);
+                    recv_exact(sock, &off, 4);
+                    
+                    int block_len = resp_len - 9;
+                    recv_exact(sock, piece_data.data() + ntohl(off), block_len);
+                    break; 
+                } else {
+                     if (resp_len > 1) {
+                        vector<char> ignore(resp_len - 1);
+                        recv_exact(sock, ignore.data(), resp_len - 1);
+                    }
+                }
+            }
+        }
+
+        // 10. Verify Hash & Save
+        string expected_hash = all_hashes.substr(piece_index * 20, 20);
+        string actual_hash = calculate_sha1_bytes(string(piece_data.begin(), piece_data.end()));
+
+        if (expected_hash != actual_hash) {
+            cerr << "Hash mismatch for piece " << piece_index << endl;
+        } else {
+            cout << "Piece " << piece_index << " downloaded to " << output_file << endl;
+        }
+
+        ofstream out(output_file, ios::binary);
+        out.write(piece_data.data(), piece_data.size());
+        out.close();
+        close(sock);
+
     } else {
         cerr << "unknown command: " << command << endl;
         return 1;
