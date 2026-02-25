@@ -293,31 +293,36 @@ void wait_for_unchoke(int sock) {
 
 // --- UPDATED HELPER: Now it only requests and receives blocks ---
 // --- UPDATED HELPER: Pipeline block requests to prevent timeouts ---
+// --- UPDATED HELPER: Sliding Window Pipeline (Max 5 in-flight) ---
 vector<char> download_piece_helper(int sock, int piece_index, long piece_size) {
     const int BLOCK_SIZE = 16 * 1024;
     vector<char> piece_data(piece_size);
     int blocks_count = (piece_size + BLOCK_SIZE - 1) / BLOCK_SIZE;
 
-    // 1. Send ALL requests for the piece at once (Pipelining)
-    for (int i = 0; i < blocks_count; ++i) {
-        int begin = i * BLOCK_SIZE;
-        int length = BLOCK_SIZE;
-        if (begin + length > piece_size) length = piece_size - begin;
-
-        uint32_t req_len = htonl(13), req_index = htonl(piece_index), req_begin = htonl(begin), req_length = htonl(length);
-        char msg_req[17];
-        memcpy(msg_req, &req_len, 4);
-        msg_req[4] = 6;
-        memcpy(msg_req + 5, &req_index, 4);
-        memcpy(msg_req + 9, &req_begin, 4);
-        memcpy(msg_req + 13, &req_length, 4);
-        
-        send(sock, msg_req, 17, 0);
-    }
-
-    // 2. Wait and receive ALL block responses
+    int blocks_requested = 0;
     int blocks_received = 0;
+    const int MAX_IN_FLIGHT = 5; // The strict BitTorrent queue limit
+
     while (blocks_received < blocks_count) {
+        // 1. Keep the pipeline filled with up to 5 pending requests
+        while (blocks_requested < blocks_count && (blocks_requested - blocks_received) < MAX_IN_FLIGHT) {
+            int begin = blocks_requested * BLOCK_SIZE;
+            int length = BLOCK_SIZE;
+            if (begin + length > piece_size) length = piece_size - begin;
+
+            uint32_t req_len = htonl(13), req_index = htonl(piece_index), req_begin = htonl(begin), req_length = htonl(length);
+            char msg_req[17];
+            memcpy(msg_req, &req_len, 4);
+            msg_req[4] = 6;
+            memcpy(msg_req + 5, &req_index, 4);
+            memcpy(msg_req + 9, &req_begin, 4);
+            memcpy(msg_req + 13, &req_length, 4);
+            
+            send(sock, msg_req, 17, 0);
+            blocks_requested++;
+        }
+
+        // 2. Wait for a block to arrive
         PeerMessage msg;
         if (receive_peer_message(sock, msg)) {
             if (msg.id == 7) {  // Message ID 7 is 'Piece' block
@@ -453,6 +458,9 @@ int main(int argc, char* argv[]) {
 
         ofstream out(output_file, ios::binary);
         
+        // --- THIS LINE FIXES THE TIMEOUT ---
+        wait_for_unchoke(sock);
+        
         if (command == "download_piece") {
             int p_idx = stoi(argv[5]);
             long size = (p_idx * piece_length + piece_length > file_length) ? file_length - (p_idx * piece_length) : piece_length;
@@ -469,7 +477,7 @@ int main(int argc, char* argv[]) {
             }
         }
         out.close(); close(sock);
-    } 
+    }
     else if (command == "magnet_parse") {
         MagnetLink m = parse_magnet_link(argv[2]);
         if (!m.tracker_url.empty()) cout << "Tracker URL: " << m.tracker_url << endl;
