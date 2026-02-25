@@ -967,6 +967,55 @@ int main(int argc, char* argv[]) {
             
             // Send it to the peer
             send(sock, ext_msg.data(), ext_msg.size(), 0);
+
+            // --- NEW LOGIC: Receive Extension Handshake ---
+            // We use a while loop because the peer might send other messages (like 'Have' or 'Unchoke') 
+            // before or after sending their extension handshake.
+            while (true) {
+                uint32_t incoming_len;
+                recv_exact(sock, &incoming_len, 4);
+                incoming_len = ntohl(incoming_len);
+
+                if (incoming_len == 0) continue; // Ignore Keep-Alive messages
+
+                char msg_id;
+                recv_exact(sock, &msg_id, 1);
+
+                if (msg_id == 20) { // ID 20: Extension Protocol Message
+                    char ext_id;
+                    recv_exact(sock, &ext_id, 1);
+
+                    if (ext_id == 0) { // Ext ID 0: Extension Handshake
+                        size_t dict_len = incoming_len - 2; // subtract msg_id and ext_id
+                        vector<char> dict_buf(dict_len);
+                        recv_exact(sock, dict_buf.data(), dict_len);
+
+                        // Parse the bencoded dictionary
+                        string dict_str(dict_buf.begin(), dict_buf.end());
+                        json ext_json = decode_bencoded_value(dict_str);
+
+                        // Extract and print the ut_metadata ID
+                        if (ext_json.contains("m") && ext_json["m"].contains("ut_metadata")) {
+                            int peer_metadata_id = ext_json["m"]["ut_metadata"].get<int>();
+                            cout << "Peer Metadata Extension ID: " << peer_metadata_id << endl;
+                        }
+                        
+                        break; // Successfully received and processed, break the loop
+                    } else {
+                        // Ignore other extension messages for now
+                        if (incoming_len > 2) {
+                            vector<char> ignore(incoming_len - 2);
+                            recv_exact(sock, ignore.data(), incoming_len - 2);
+                        }
+                    }
+                } else {
+                    // Ignore non-extension messages (like Bitfield, Have, etc.)
+                    if (incoming_len > 1) {
+                        vector<char> ignore(incoming_len - 1);
+                        recv_exact(sock, ignore.data(), incoming_len - 1);
+                    }
+                }
+            }
         }
 
         close(sock);
