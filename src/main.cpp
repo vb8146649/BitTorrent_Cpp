@@ -275,8 +275,8 @@ int connect_and_handshake(const Peer& p, const string& info_hash_bytes, bool req
     return sock;
 }
 
-// Downloads a single piece by managing Interested, Unchoke, and Request blocks
-vector<char> download_piece_helper(int sock, int piece_index, long piece_size) {
+// --- NEW HELPER: Call this exactly once before downloading pieces ---
+void wait_for_unchoke(int sock) {
     // 1. Send Interested
     uint32_t len_interested = htonl(1);
     char msg_interested[5];
@@ -289,8 +289,10 @@ vector<char> download_piece_helper(int sock, int piece_index, long piece_size) {
     while (receive_peer_message(sock, msg)) {
         if (msg.id == 1) break; 
     }
+}
 
-    // 3. Request Blocks
+// --- UPDATED HELPER: Now it only requests and receives blocks ---
+vector<char> download_piece_helper(int sock, int piece_index, long piece_size) {
     const int BLOCK_SIZE = 16 * 1024;
     vector<char> piece_data(piece_size);
     int blocks_count = (piece_size + BLOCK_SIZE - 1) / BLOCK_SIZE;
@@ -309,6 +311,7 @@ vector<char> download_piece_helper(int sock, int piece_index, long piece_size) {
         memcpy(msg_req + 13, &req_length, 4);
         send(sock, msg_req, 17, 0);
 
+        PeerMessage msg;
         while (receive_peer_message(sock, msg)) {
             if (msg.id == 7) { 
                 uint32_t off;
@@ -530,27 +533,33 @@ int main(int argc, char* argv[]) {
             }
         }
 
-        if (command == "magnet_download_piece") {
-            int p_idx = stoi(argv[5]);
-            long size = (p_idx * piece_length + piece_length > file_length) ? file_length - (p_idx * piece_length) : piece_length;
-            vector<char> data = download_piece_helper(sock, p_idx, size);
+        if (command == "magnet_download_piece" || command == "magnet_download") {
             
-            ofstream out(argv[3], ios::binary);
-            out.write(data.data(), data.size());
-            cout << "Piece " << p_idx << " downloaded to " << argv[3] << endl;
-        } 
-        else if (command == "magnet_download") {
-            int num_pieces = (file_length + piece_length - 1) / piece_length;
-            ofstream out(argv[3], ios::binary);
+            // --- ADD THIS LINE ---
+            wait_for_unchoke(sock);
             
-            for (int p_idx = 0; p_idx < num_pieces; ++p_idx) {
-                long size = (p_idx == num_pieces - 1) ? file_length - (p_idx * piece_length) : piece_length;
+            if (command == "magnet_download_piece") {
+                int p_idx = stoi(argv[5]);
+                long size = (p_idx * piece_length + piece_length > file_length) ? file_length - (p_idx * piece_length) : piece_length;
                 vector<char> data = download_piece_helper(sock, p_idx, size);
+                
+                ofstream out(argv[3], ios::binary);
                 out.write(data.data(), data.size());
-                cout << "Downloaded piece " << p_idx << endl;
+                cout << "Piece " << p_idx << " downloaded to " << argv[3] << endl;
+            } 
+            else if (command == "magnet_download") {
+                int num_pieces = (file_length + piece_length - 1) / piece_length;
+                ofstream out(argv[3], ios::binary);
+                
+                for (int p_idx = 0; p_idx < num_pieces; ++p_idx) {
+                    long size = (p_idx == num_pieces - 1) ? file_length - (p_idx * piece_length) : piece_length;
+                    vector<char> data = download_piece_helper(sock, p_idx, size);
+                    out.write(data.data(), data.size());
+                    cout << "Downloaded piece " << p_idx << endl;
+                }
+                out.close();
+                cout << "Download complete: " << argv[3] << endl;
             }
-            out.close();
-            cout << "Download complete: " << argv[3] << endl;
         }
         close(sock);
     } else {
