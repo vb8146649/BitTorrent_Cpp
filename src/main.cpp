@@ -56,6 +56,26 @@ string url_encode(const string& value) {
     return escaped.str();
 }
 
+// --- Helper: URL Decode a string ---
+string url_decode(const string& value) {
+    string result;
+    for (size_t i = 0; i < value.length(); ++i) {
+        if (value[i] == '%' && i + 2 < value.length()) {
+            int hex_val;
+            stringstream ss;
+            ss << hex << value.substr(i + 1, 2);
+            ss >> hex_val;
+            result += static_cast<char>(hex_val);
+            i += 2;
+        } else if (value[i] == '+') {
+            result += ' ';
+        } else {
+            result += value[i];
+        }
+    }
+    return result;
+}
+
 // --- Helper: Write Callback for CURL ---
 size_t WriteCallback(void* contents, size_t size, size_t nmemb, void* userp) {
     ((std::string*)userp)->append((char*)contents, size * nmemb);
@@ -306,7 +326,7 @@ int main(int argc, char* argv[]) {
     cerr << unitbuf;
 
     if (argc < 2) {
-        cerr << "Usage: " << argv[0] << " decode <encoded_value>" << endl;
+        cerr << "Usage: " << argv[0] << " <command> <args>" << endl;
         return 1;
     }
 
@@ -508,10 +528,6 @@ int main(int argc, char* argv[]) {
         // 3. Handle Messages (Bitfield -> Interested -> Unchoke)
         bool unchoked = false;
         
-        // Wait for Bitfield (ID 5) - Optional but common
-        // Send Interested (ID 2)
-        // Message Format: <Length (4 bytes)><ID (1 byte)><Payload>
-        
         // Send 'Interested' (Length=1, ID=2)
         uint32_t len_interested = htonl(1);
         char msg_interested[5];
@@ -554,9 +570,8 @@ int main(int argc, char* argv[]) {
             }
 
             // Send Request (ID 6)
-            // Payload: Index(4) + Begin(4) + Length(4)
             uint32_t req_len = htonl(13);
-            uint32_t req_id = 6; // sent as byte later
+            uint32_t req_id = 6; 
             uint32_t req_index = htonl(piece_index);
             uint32_t req_begin = htonl(begin);
             uint32_t req_length = htonl(length);
@@ -571,7 +586,6 @@ int main(int argc, char* argv[]) {
             send(sock, msg_req, 17, 0);
 
             // Receive Piece (ID 7)
-            // Payload: Index(4) + Begin(4) + Block(variable)
             while (true) {
                 uint32_t resp_len;
                 recv_exact(sock, &resp_len, 4);
@@ -601,15 +615,12 @@ int main(int argc, char* argv[]) {
         close(sock);
 
         // 5. Verify Hash
-        // Extract expected hash from torrent metadata
         string all_hashes = meta["info"]["pieces"].get<string>();
         string expected_hash = all_hashes.substr(piece_index * 20, 20);
         string actual_hash = calculate_sha1_bytes(string(piece_data.begin(), piece_data.end()));
 
         if (expected_hash != actual_hash) {
             cerr << "Hash mismatch for piece " << piece_index << endl;
-            // Depending on challenge requirements, might want to return 1
-            // But usually we print success/fail. 
         } else {
             cout << "Piece " << piece_index << " downloaded to " << output_file << endl;
         }
@@ -740,6 +751,51 @@ int main(int argc, char* argv[]) {
         out.close();
         close(sock);
         cout << "Download complete: " << output_file << endl;
+    } else if (command == "magnet_parse") {
+        if (argc < 3) return 1;
+        string magnet_link = argv[2];
+
+        // Ensure it is a magnet link
+        string prefix = "magnet:?";
+        if (magnet_link.find(prefix) != 0) {
+            cerr << "Invalid magnet link format" << endl;
+            return 1;
+        }
+
+        string query = magnet_link.substr(prefix.length());
+        string xt, tr;
+
+        // Split query parameters by '&'
+        size_t start = 0;
+        while (start < query.length()) {
+            size_t end = query.find('&', start);
+            if (end == string::npos) end = query.length();
+
+            string param = query.substr(start, end - start);
+            size_t equals_pos = param.find('=');
+            if (equals_pos != string::npos) {
+                string key = param.substr(0, equals_pos);
+                string val = param.substr(equals_pos + 1);
+
+                if (key == "xt") {
+                    // Extract the hash from 'urn:btih:<hash>'
+                    string prefix_xt = "urn:btih:";
+                    if (val.find(prefix_xt) == 0) {
+                        xt = val.substr(prefix_xt.length());
+                    }
+                } else if (key == "tr") {
+                    // URL-Decode the tracker URL
+                    tr = url_decode(val);
+                }
+            }
+            start = end + 1;
+        }
+
+        if (!tr.empty()) {
+            cout << "Tracker URL: " << tr << endl;
+        }
+        cout << "Info Hash: " << xt << endl;
+
     } else {
         cerr << "unknown command: " << command << endl;
         return 1;
