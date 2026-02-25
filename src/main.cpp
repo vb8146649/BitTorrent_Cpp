@@ -602,6 +602,8 @@ int main(int argc, char* argv[]) {
                 recv_exact(sock, &resp_len, 4);
                 resp_len = ntohl(resp_len);
 
+                if (resp_len == 0) continue;
+
                 char resp_id;
                 recv_exact(sock, &resp_id, 1);
 
@@ -731,6 +733,9 @@ int main(int argc, char* argv[]) {
                     resp_len = ntohl(resp_len);
                     char resp_id;
                     recv_exact(sock, &resp_id, 1);
+
+                    if (resp_len == 0) continue;
+                    
                     if (resp_id == 7) {
                         uint32_t idx, off;
                         recv_exact(sock, &idx, 4);
