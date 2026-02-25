@@ -933,6 +933,42 @@ int main(int argc, char* argv[]) {
         // Print received Peer ID
         cout << "Peer ID: " << to_hex((unsigned char*)response_buf + 48, 20) << endl;
 
+        uint32_t msg_len;
+        recv_exact(sock, &msg_len, 4);
+        msg_len = ntohl(msg_len);
+        
+        if (msg_len > 0) {
+            char id;
+            recv_exact(sock, &id, 1); // Read message ID
+            
+            if (msg_len > 1) {
+                // Read and ignore the rest of the payload
+                vector<char> payload(msg_len - 1);
+                recv_exact(sock, payload.data(), msg_len - 1);
+            }
+        }
+
+        // 2. Check if the peer supports extensions (20th bit from the right is index 25, bit 0x10)
+        if (response_buf[25] & 0x10) {
+            // Hand-coded bencoded dictionary: {"m": {"ut_metadata": 1}}
+            string ext_payload = "d1:md11:ut_metadatai1eee";
+            
+            // Length prefix: 1 byte (msg_id) + 1 byte (ext_msg_id) + payload length
+            uint32_t ext_len = htonl(2 + ext_payload.length());
+            
+            // Allocate buffer: 4 (len) + 1 (id) + 1 (ext_id) + payload size
+            vector<char> ext_msg(4 + 2 + ext_payload.length());
+            
+            // Construct the message
+            memcpy(ext_msg.data(), &ext_len, 4);
+            ext_msg[4] = 20; // Standard Message ID for "Extension Protocol"
+            ext_msg[5] = 0;  // Extension Message ID for "Handshake"
+            memcpy(ext_msg.data() + 6, ext_payload.c_str(), ext_payload.length());
+            
+            // Send it to the peer
+            send(sock, ext_msg.data(), ext_msg.size(), 0);
+        }
+
         close(sock);
     } else {
         cerr << "unknown command: " << command << endl;
