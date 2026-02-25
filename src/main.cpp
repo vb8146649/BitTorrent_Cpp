@@ -735,7 +735,7 @@ int main(int argc, char* argv[]) {
                     recv_exact(sock, &resp_id, 1);
 
                     if (resp_len == 0) continue;
-                    
+
                     if (resp_id == 7) {
                         uint32_t idx, off;
                         recv_exact(sock, &idx, 4);
@@ -1200,6 +1200,73 @@ int main(int argc, char* argv[]) {
                 memcpy(req_msg.data() + 6, metadata_req_payload.c_str(), metadata_req_payload.length());
                 
                 send(sock, req_msg.data(), req_msg.size(), 0);
+
+                // --- 8. Receive Metadata Data Message ---
+                while (true) {
+                    uint32_t incoming_len;
+                    recv_exact(sock, &incoming_len, 4);
+                    incoming_len = ntohl(incoming_len);
+
+                    if (incoming_len == 0) continue; // Keep-alive
+
+                    char msg_id;
+                    recv_exact(sock, &msg_id, 1);
+
+                    if (msg_id == 20) { // Extension protocol message
+                        char ext_id;
+                        recv_exact(sock, &ext_id, 1);
+
+                        // 1 is the ID we assigned to ut_metadata in our extension handshake
+                        if (ext_id == 1) { 
+                            size_t payload_len = incoming_len - 2;
+                            vector<char> payload_buf(payload_len);
+                            recv_exact(sock, payload_buf.data(), payload_len);
+
+                            string payload_str(payload_buf.begin(), payload_buf.end());
+
+                            // Parse the bencoded dict to find the exact byte where it ends
+                            size_t bencode_end_index = 0;
+                            json ext_dict = decode_helper(payload_str, bencode_end_index);
+
+                            // Check if it's a data message (msg_type: 1)
+                            if (ext_dict.contains("msg_type") && ext_dict["msg_type"] == 1) {
+                                // The raw metadata (the actual 'info' dictionary) starts right after the bencoded payload dictionary
+                                string raw_metadata = payload_str.substr(bencode_end_index);
+
+                                // Decode the raw metadata into JSON so we can extract length/piece info
+                                json info_json = decode_bencoded_value(raw_metadata);
+
+                                cout << "Tracker URL: " << tr << endl;
+                                if (info_json.contains("length")) {
+                                    cout << "Length: " << info_json["length"] << endl;
+                                }
+                                
+                                // Calculate the SHA-1 of the raw metadata bytes to prove it matches
+                                cout << "Info Hash: " << to_hex(calculate_sha1_bytes(raw_metadata)) << endl;
+                                
+                                cout << "Piece Length: " << info_json["piece length"] << endl;
+                                cout << "Piece Hashes:" << endl;
+                                
+                                string pieces = info_json["pieces"].get<string>();
+                                for (size_t i = 0; i < pieces.length(); i += 20) {
+                                    cout << to_hex(pieces.substr(i, 20)) << endl;
+                                }
+                                break; // Done downloading the metadata piece!
+                            }
+                        } else {
+                            if (incoming_len > 2) {
+                                vector<char> ignore(incoming_len - 2);
+                                recv_exact(sock, ignore.data(), incoming_len - 2);
+                            }
+                        }
+                    } else {
+                        // Ignore non-extension messages (Choke, Unchoke, Have, etc.)
+                        if (incoming_len > 1) {
+                            vector<char> ignore(incoming_len - 1);
+                            recv_exact(sock, ignore.data(), incoming_len - 1);
+                        }
+                    }
+                }
             }
         }
 
