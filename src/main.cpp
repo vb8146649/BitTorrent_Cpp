@@ -76,7 +76,18 @@ string url_decode(const string& value) {
     return result;
 }
 
+
 // --- Helper: Write Callback for CURL ---
+string hex_decode(const string& hexStr) {
+    string bytes;
+    for (size_t i = 0; i < hexStr.length(); i += 2) {
+        string byteString = hexStr.substr(i, 2);
+        char byte = (char) strtol(byteString.c_str(), NULL, 16);
+        bytes.push_back(byte);
+    }
+    return bytes;
+}
+
 size_t WriteCallback(void* contents, size_t size, size_t nmemb, void* userp) {
     ((std::string*)userp)->append((char*)contents, size * nmemb);
     return size * nmemb;
@@ -796,6 +807,133 @@ int main(int argc, char* argv[]) {
         }
         cout << "Info Hash: " << xt << endl;
 
+    } else if (command == "magnet_handshake") {
+        if (argc < 3) return 1;
+        string magnet_link = argv[2];
+
+        // 1. Parse Magnet Link
+        string prefix = "magnet:?";
+        if (magnet_link.find(prefix) != 0) return 1;
+
+        string query = magnet_link.substr(prefix.length());
+        string xt, tr;
+        size_t start = 0;
+
+        while (start < query.length()) {
+            size_t end = query.find('&', start);
+            if (end == string::npos) end = query.length();
+
+            string param = query.substr(start, end - start);
+            size_t equals_pos = param.find('=');
+            if (equals_pos != string::npos) {
+                string key = param.substr(0, equals_pos);
+                string val = param.substr(equals_pos + 1);
+
+                if (key == "xt") {
+                    if (val.find("urn:btih:") == 0) xt = val.substr(9);
+                } else if (key == "tr") {
+                    tr = url_decode(val);
+                }
+            }
+            start = end + 1;
+        }
+
+        // Convert hex hash string (d69f...) into 20 raw bytes
+        string info_hash_bytes = hex_decode(xt);
+
+        // 2. Fetch Peers via HTTP Tracker GET
+        CURL* curl = curl_easy_init();
+        string readBuffer;
+        if (curl) {
+            // Notice left=999: Magnet links lack file lengths, so we send a dummy value.
+            string url_query = "?info_hash=" + url_encode(info_hash_bytes) +
+                               "&peer_id=00112233445566778899&port=6881&uploaded=0&downloaded=0&left=999&compact=1";
+            
+            curl_easy_setopt(curl, CURLOPT_URL, (tr + url_query).c_str());
+            curl_easy_setopt(curl, CURLOPT_WRITEFUNCTION, WriteCallback);
+            curl_easy_setopt(curl, CURLOPT_WRITEDATA, &readBuffer);
+            curl_easy_perform(curl);
+            curl_easy_cleanup(curl);
+        }
+
+        // Extract peers list from tracker response
+        vector<Peer> peers;
+        string peers_raw = get_bencoded_value_raw(readBuffer, "peers");
+        if (!peers_raw.empty()) {
+            size_t colon = peers_raw.find(':');
+            if (colon != string::npos) {
+                string binary = peers_raw.substr(colon + 1);
+                for (size_t i = 0; i < binary.length(); i += 6) {
+                    if (i + 6 > binary.length()) break;
+                    unsigned char ip[4], port_bytes[2];
+                    memcpy(ip, &binary[i], 4);
+                    memcpy(port_bytes, &binary[i+4], 2);
+                    
+                    peers.push_back({
+                        to_string((int)ip[0]) + "." + to_string((int)ip[1]) + "." +
+                        to_string((int)ip[2]) + "." + to_string((int)ip[3]),
+                        (port_bytes[0] << 8) | port_bytes[1]
+                    });
+                }
+            }
+        }
+
+        if (peers.empty()) {
+            cerr << "No peers found from tracker." << endl;
+            return 1;
+        }
+
+        // Use the first peer
+        Peer p = peers[0];
+
+        // 3. Establish TCP Connection & Send Extension Handshake
+        int sock = socket(AF_INET, SOCK_STREAM, 0);
+        struct sockaddr_in addr;
+        addr.sin_family = AF_INET;
+        addr.sin_port = htons(p.port);
+        inet_pton(AF_INET, p.ip.c_str(), &addr.sin_addr);
+
+        if (connect(sock, (struct sockaddr*)&addr, sizeof(addr)) < 0) {
+            cerr << "Connection failed" << endl;
+            return 1;
+        }
+
+        // Construct Handshake Message (68 Bytes)
+        char handshake_msg[68];
+        
+        // A. Protocol String Length (1)
+        handshake_msg[0] = 19;
+        
+        // B. Protocol String (19)
+        memcpy(&handshake_msg[1], "BitTorrent protocol", 19);
+        
+        // C. Reserved Bytes (8)
+        memset(&handshake_msg[20], 0, 8);
+        
+        // *** THE CRITICAL CHANGE FOR THIS STAGE ***
+        // We set the 20th bit from the right to 1 to signal Extension Protocol support.
+        // 20 / 8 = 2. So it's 2 full bytes from the right (byte index 5).
+        // 20 % 8 = 4. So it's bit 4 of that byte (1 << 4 = 16 = 0x10).
+        // Array index logic: index 20 (start) + 5 (offset) = 25.
+        handshake_msg[25] = 0x10;
+        
+        // D. Info Hash (20)
+        memcpy(&handshake_msg[28], info_hash_bytes.c_str(), 20);
+        
+        // E. Peer ID (20)
+        string my_peer_id = "00112233445566778899";
+        memcpy(&handshake_msg[48], my_peer_id.c_str(), 20);
+
+        // Send and Receive
+        send(sock, handshake_msg, 68, 0);
+
+        char response_buf[68];
+        recv_exact(sock, response_buf, 68);
+
+        // Print received Peer ID
+        cout << "Peer ID: " << to_hex((unsigned char*)response_buf + 48, 20) << endl;
+
+        close(sock);
     } else {
         cerr << "unknown command: " << command << endl;
         return 1;
