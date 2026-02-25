@@ -292,11 +292,13 @@ void wait_for_unchoke(int sock) {
 }
 
 // --- UPDATED HELPER: Now it only requests and receives blocks ---
+// --- UPDATED HELPER: Pipeline block requests to prevent timeouts ---
 vector<char> download_piece_helper(int sock, int piece_index, long piece_size) {
     const int BLOCK_SIZE = 16 * 1024;
     vector<char> piece_data(piece_size);
     int blocks_count = (piece_size + BLOCK_SIZE - 1) / BLOCK_SIZE;
 
+    // 1. Send ALL requests for the piece at once (Pipelining)
     for (int i = 0; i < blocks_count; ++i) {
         int begin = i * BLOCK_SIZE;
         int length = BLOCK_SIZE;
@@ -309,19 +311,27 @@ vector<char> download_piece_helper(int sock, int piece_index, long piece_size) {
         memcpy(msg_req + 5, &req_index, 4);
         memcpy(msg_req + 9, &req_begin, 4);
         memcpy(msg_req + 13, &req_length, 4);
+        
         send(sock, msg_req, 17, 0);
+    }
 
+    // 2. Wait and receive ALL block responses
+    int blocks_received = 0;
+    while (blocks_received < blocks_count) {
         PeerMessage msg;
-        while (receive_peer_message(sock, msg)) {
-            if (msg.id == 7) { 
+        if (receive_peer_message(sock, msg)) {
+            if (msg.id == 7) {  // Message ID 7 is 'Piece' block
                 uint32_t off;
                 memcpy(&off, msg.payload.data() + 4, 4);
                 off = ntohl(off);
+                
+                // Copy the block payload directly into the correct offset of our piece buffer
                 memcpy(piece_data.data() + off, msg.payload.data() + 8, msg.payload.size() - 8);
-                break;
+                blocks_received++;
             }
         }
     }
+    
     return piece_data;
 }
 
